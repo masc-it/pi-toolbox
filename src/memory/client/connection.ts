@@ -14,7 +14,7 @@ import {
 	type MemoryRequest,
 	type MemoryResponse,
 } from "../protocol/messages.ts";
-import { connectToMemoryService } from "../server/lifecycle.ts";
+import { connectToMemoryService, tryConnectToMemoryService } from "../server/lifecycle.ts";
 
 const REQUEST_TIMEOUT_MS = 30_000;
 
@@ -68,12 +68,24 @@ export class MemoryServerConnection {
 		this.socket.write(encodeMemoryFrame(handshake));
 	}
 
+	get isClosed(): boolean {
+		return this.closed;
+	}
+
 	static async connect(
 		config: MemoryConfig,
 		options: MemoryConnectionOptions,
 	): Promise<MemoryServerConnection> {
 		const socket = await connectToMemoryService(config, createMemoryServicePaths(config.dataDirectory));
 		return this.completeConnection(socket, options);
+	}
+
+	static async connectExisting(
+		config: MemoryConfig,
+		options: MemoryConnectionOptions,
+	): Promise<MemoryServerConnection | null> {
+		const socket = await tryConnectToMemoryService(createMemoryServicePaths(config.dataDirectory).socketPath);
+		return socket ? this.completeConnection(socket, options) : null;
 	}
 
 	static async connectSocket(socketPath: string, options: MemoryConnectionOptions): Promise<MemoryServerConnection> {
@@ -190,6 +202,7 @@ function validateResult(method: MemoryMethod, value: unknown): unknown {
 		case "connectSession":
 		case "captureUser":
 		case "captureAgent":
+		case "shutdown":
 			if (value !== null) throw new Error(`Memory server returned an invalid ${method} result`);
 			return null;
 		case "settleExchange":
@@ -197,7 +210,6 @@ function validateResult(method: MemoryMethod, value: unknown): unknown {
 			if (typeof value !== "boolean") throw new Error(`Memory server returned an invalid ${method} result`);
 			return value;
 		case "getStatus":
-		case "changeEnabled":
 			if (!isMemoryStatus(value)) throw new Error(`Memory server returned an invalid ${method} result`);
 			return value;
 	}

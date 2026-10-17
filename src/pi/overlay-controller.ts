@@ -44,6 +44,7 @@ export class ToolboxOverlayController {
 						tui,
 						theme,
 						config,
+						saveProfile: (workflow, profile) => this.configStore.saveProfile(workflow, profile),
 						submitPrompt: this.submitPrompt,
 					});
 					const overlay = new ToolboxOverlay(view, tui, theme, screens, memoryStatus, () => done());

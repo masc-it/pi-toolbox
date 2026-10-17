@@ -5,6 +5,7 @@ import type { ToolboxScreen, ToolboxScreenHost } from "./screen.ts";
 
 interface LandingItem {
 	label: string;
+	shortcut?: string;
 	description: string;
 	view: ToolboxView;
 }
@@ -12,11 +13,13 @@ interface LandingItem {
 const ITEMS: readonly LandingItem[] = [
 	{
 		label: "Prompt Polish",
+		shortcut: "Ctrl+Enter",
 		description: "Rewrite the current editor prompt with precise language and structure.",
 		view: "polish",
 	},
 	{
 		label: "Context Finder",
+		shortcut: "Ctrl+.",
 		description: "Find relevant project files and symbols, then append them to the current prompt.",
 		view: "context-finder",
 	},
@@ -50,7 +53,8 @@ export class LandingScreen implements ToolboxScreen {
 			const label = selected ? this.theme.fg("accent", this.theme.bold(item.label)) : this.theme.fg("text", item.label);
 			lines.push(`${marker} ${label}`);
 			if (selected) {
-				const description = wrapTextWithAnsi(this.theme.fg("muted", item.description), Math.max(1, width - 4));
+				const text = item.shortcut ? `${item.shortcut} · ${item.description}` : item.description;
+				const description = wrapTextWithAnsi(this.theme.fg("muted", text), Math.max(1, width - 4));
 				lines.push(...description.map((line) => `    ${line}`));
 			}
 		}

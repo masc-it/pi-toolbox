@@ -1,8 +1,7 @@
+import type { WorkflowModelProfile } from "../domain.ts";
+import { WorkflowModelClient, formatModelProfile } from "../model/client.ts";
 import { getPiInvocation } from "../pi/invocation.ts";
 import { runHeadlessAgent, type HeadlessAgentProgress } from "../pi/headless-agent.ts";
-
-export const CONTEXT_FINDER_MODEL = "openai-codex/gpt-6-luna";
-export const CONTEXT_FINDER_THINKING_LEVEL = "medium";
 
 const CONTEXT_FINDER_TOOLS = "read,grep,find,ls,bash";
 const MAX_REFERENCES = 50;
@@ -20,14 +19,18 @@ Do not include a heading, preamble, summary, code fence, or non-reference bullet
 export type ContextFinderProgress = HeadlessAgentProgress;
 
 export class ContextFinderWorkflow {
+	constructor(private readonly modelClient: WorkflowModelClient) {}
+
 	async find(
 		prompt: string,
 		cwd: string,
+		profile: WorkflowModelProfile,
 		signal: AbortSignal,
 		onProgress?: (progress: ContextFinderProgress) => void,
 	): Promise<string> {
 		const query = prompt.trim();
 		if (query.length === 0) throw new Error("Enter a prompt before finding context");
+		this.modelClient.resolve(profile);
 
 		const args = [
 			"--mode",
@@ -36,9 +39,9 @@ export class ContextFinderWorkflow {
 			"--no-session",
 			"--no-approve",
 			"--model",
-			CONTEXT_FINDER_MODEL,
+			formatModelProfile(profile),
 			"--thinking",
-			CONTEXT_FINDER_THINKING_LEVEL,
+			profile.thinkingLevel,
 			"--tools",
 			CONTEXT_FINDER_TOOLS,
 			"--append-system-prompt",

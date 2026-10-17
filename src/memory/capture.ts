@@ -1,7 +1,7 @@
+import { existsSync } from "node:fs";
 import { getAgentDir, type AgentEndEvent, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { MemorySessionClient } from "./client/capture.ts";
-import { MemoryServerConnection } from "./client/connection.ts";
-import { createMemoryConfig, MEMORY_CLIENT_VERSION } from "./config.ts";
+import { createMemoryConfig, createMemoryServicePaths, MEMORY_CLIENT_VERSION } from "./config.ts";
+import { emptyMemoryStatus, MemorySettingsStore } from "./settings.ts";
 import type { MemoryStatus } from "./settings-protocol.ts";
 
 export interface MemorySessionIdentity {
@@ -10,34 +10,44 @@ export interface MemorySessionIdentity {
 }
 
 interface MemoryClient {
+	readonly connected: boolean;
 	captureUser(content: string, createdAt: string): Promise<void>;
 	captureAgent(content: string, createdAt: string): Promise<void>;
 	settleExchange(settledAt: string): Promise<boolean>;
 	getStatus(): Promise<MemoryStatus>;
-	changeEnabled(action: "on" | "off" | "toggle"): Promise<MemoryStatus>;
+	shutdown(): Promise<void>;
 	close(settledAt: string): Promise<void>;
 	disconnect(): void;
 }
 
-type MemoryClientConnector = (identity: MemorySessionIdentity) => Promise<MemoryClient>;
+type MemoryClientConnector = (identity: MemorySessionIdentity, startService: boolean) => Promise<MemoryClient | null>;
 
 export class MemoryClientRuntime {
 	private identity: MemorySessionIdentity | null = null;
 	private client: MemoryClient | null = null;
-	private connectionFlight: Promise<MemoryClient> | null = null;
+	private connectionFlight: Promise<MemoryClient | null> | null = null;
 
-	constructor(private readonly connect: MemoryClientConnector) {}
+	constructor(
+		private readonly connect: MemoryClientConnector,
+		private readonly settings: MemorySettingsStore,
+	) {}
+
+	isEnabled(): boolean {
+		try {
+			if (this.settings.isEnabled()) return true;
+		} catch {
+			// An unreadable preference must never enable capture.
+		}
+		this.disconnect();
+		return false;
+	}
 
 	async start(identity: MemorySessionIdentity): Promise<void> {
-		if (this.identity) {
-			if (this.identity.sessionId === identity.sessionId && this.identity.cwd === identity.cwd) {
-				await this.requireClient();
-				return;
-			}
+		if (this.identity && (this.identity.sessionId !== identity.sessionId || this.identity.cwd !== identity.cwd)) {
 			await this.close();
 		}
-		this.identity = identity;
-		await this.requireClient();
+		this.identity ??= identity;
+		if (this.isEnabled()) await this.requireClient();
 	}
 
 	async captureUser(content: string, createdAt: string): Promise<void> {
@@ -53,20 +63,55 @@ export class MemoryClientRuntime {
 	}
 
 	async getStatus(): Promise<MemoryStatus> {
-		return this.control((client) => client.getStatus());
+		const enabled = this.settings.isEnabled();
+		if (!enabled) {
+			this.disconnect();
+			return emptyMemoryStatus(false);
+		}
+		if (this.client?.connected) return this.client.getStatus();
+		this.disconnect();
+		if (!this.identity) return emptyMemoryStatus(true);
+		// Status is connect-only: inspecting Toolbox must not start a service.
+		const client = await this.connect(this.identity, false);
+		try {
+			return client ? await client.getStatus() : emptyMemoryStatus(true);
+		} finally {
+			client?.disconnect();
+		}
 	}
 
 	async changeEnabled(action: "on" | "off" | "toggle"): Promise<MemoryStatus> {
-		return this.control((client) => client.changeEnabled(action));
+		const enabled = action === "toggle" ? !this.settings.isEnabled() : action === "on";
+		this.settings.setEnabled(enabled);
+		if (enabled) {
+			await this.requireClient();
+			return this.getStatus();
+		}
+		this.disconnect();
+		// Join any startup already in progress so it cannot outlive disable.
+		try {
+			(await this.connectionFlight)?.disconnect();
+		} catch {
+			// A disabled or failed startup has no connected client to close.
+		}
+		if (this.identity) {
+			const client = await this.connect(this.identity, false);
+			try {
+				await client?.shutdown();
+			} finally {
+				client?.disconnect();
+			}
+		}
+		return emptyMemoryStatus(false);
 	}
 
 	async close(): Promise<void> {
 		this.identity = null;
-		const connectionFlight = this.connectionFlight;
+		const flight = this.connectionFlight;
 		this.connectionFlight = null;
-		if (connectionFlight) {
+		if (flight) {
 			try {
-				(await connectionFlight).disconnect();
+				(await flight)?.disconnect();
 			} catch {
 				// A failed connection has no resource to close.
 			}
@@ -74,6 +119,10 @@ export class MemoryClientRuntime {
 		const client = this.client;
 		this.client = null;
 		if (!client) return;
+		if (!this.isEnabled()) {
+			client.disconnect();
+			return;
+		}
 		try {
 			await client.close(new Date().toISOString());
 		} catch {
@@ -82,38 +131,33 @@ export class MemoryClientRuntime {
 	}
 
 	private async capture(operation: (client: MemoryClient) => Promise<unknown>): Promise<void> {
+		if (!this.isEnabled()) return;
 		try {
-			await operation(await this.requireClient());
+			const client = await this.requireClient();
+			if (client && this.isEnabled()) await operation(client);
 		} catch {
 			this.disconnect();
 		}
 	}
 
-	private async control<T>(operation: (client: MemoryClient) => Promise<T>): Promise<T> {
-		try {
-			return await operation(await this.requireClient());
-		} catch (error) {
-			this.disconnect();
-			throw error;
-		}
-	}
-
-	private async requireClient(): Promise<MemoryClient> {
-		if (this.client) return this.client;
+	private async requireClient(): Promise<MemoryClient | null> {
+		if (!this.isEnabled()) return null;
+		if (this.client?.connected) return this.client;
+		this.disconnect();
 		const identity = this.identity;
 		if (!identity) throw new Error("Memory session is not started");
-		const connectionFlight = this.connectionFlight ?? this.connect(identity);
-		this.connectionFlight = connectionFlight;
+		const flight = this.connectionFlight ?? this.connect(identity, true);
+		this.connectionFlight = flight;
 		try {
-			const client = await connectionFlight;
-			if (this.identity !== identity) {
-				client.disconnect();
-				throw new Error("Memory session changed while connecting");
+			const client = await flight;
+			if (this.identity !== identity || !this.isEnabled()) {
+				client?.disconnect();
+				return null;
 			}
 			this.client = client;
 			return client;
 		} finally {
-			if (this.connectionFlight === connectionFlight) this.connectionFlight = null;
+			if (this.connectionFlight === flight) this.connectionFlight = null;
 		}
 	}
 
@@ -127,31 +171,32 @@ export interface MemoryControl {
 	getStatus(): Promise<MemoryStatus>;
 }
 
-export function registerMemory(pi: ExtensionAPI): MemoryControl {
-	const config = createMemoryConfig(getAgentDir());
-	const runtime = new MemoryClientRuntime(async (identity) => {
-		const connection = await MemoryServerConnection.connect(config, {
-			clientVersion: MEMORY_CLIENT_VERSION,
-			sessionId: identity.sessionId,
-			cwd: identity.cwd,
-		});
-		try {
-			await connection.request("connectSession", {});
-			return new MemorySessionClient(connection);
-		} catch (error) {
-			connection.close();
-			throw error;
-		}
-	});
+export function registerMemory(pi: ExtensionAPI, agentDirectory = getAgentDir()): MemoryControl {
+	const config = createMemoryConfig(agentDirectory);
+	const paths = createMemoryServicePaths(config.dataDirectory);
+	const settings = new MemorySettingsStore(config.dataDirectory);
+	const runtime = new MemoryClientRuntime(async (identity, startService) => {
+		if (!startService && !existsSync(paths.socketPath)) return null;
+		if (startService && !settings.isEnabled()) return null;
+		const [{ MemoryServerConnection }, { MemorySessionClient }] = await Promise.all([
+			import("./client/connection.ts"),
+			import("./client/capture.ts"),
+		]);
+		const options = { clientVersion: MEMORY_CLIENT_VERSION, sessionId: identity.sessionId, cwd: identity.cwd };
+		const connection = startService
+			? await MemoryServerConnection.connect(config, options)
+			: await MemoryServerConnection.connectExisting(config, options);
+		if (!connection) return null;
+		return new MemorySessionClient(connection);
+	}, settings);
 
 	pi.on("session_start", (_event, ctx) => {
-		// Not awaited: Pi waits for session_start handlers before rendering startup,
-		// and a slow or failing memory server must not delay or interrupt the session.
-		// Later captures join the same in-flight connection.
-		runtime.start({ sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd }).catch(() => undefined);
+		// Enabled startup stays non-blocking; disabled startup only remembers identity.
+		void runtime.start({ sessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd }).catch(() => undefined);
 	});
 
 	pi.on("message_end", async (event) => {
+		if (!runtime.isEnabled()) return;
 		const content = getConversationMessageText(event.message);
 		if (content.length === 0) return;
 		const createdAt = new Date(event.message.timestamp).toISOString();
@@ -163,7 +208,7 @@ export function registerMemory(pi: ExtensionAPI): MemoryControl {
 	});
 
 	pi.on("agent_settled", async () => {
-		await runtime.settleExchange(new Date().toISOString());
+		if (runtime.isEnabled()) await runtime.settleExchange(new Date().toISOString());
 	});
 
 	pi.on("session_shutdown", async () => {
@@ -174,8 +219,7 @@ export function registerMemory(pi: ExtensionAPI): MemoryControl {
 		description: "Enable or disable Memory globally",
 		handler: async (args, ctx) => {
 			try {
-				const action = parseMemoryCommandAction(args);
-				const status = await runtime.changeEnabled(action);
+				const status = await runtime.changeEnabled(parseMemoryCommandAction(args));
 				ctx.ui.notify(`Memory is ${status.enabled ? "on" : "off"}`, "info");
 			} catch (error) {
 				ctx.ui.notify(error instanceof Error ? error.message : String(error), "error");
@@ -195,9 +239,7 @@ export function getConversationMessageText(message: AgentEndEvent["messages"][nu
 		.join("\n\n");
 }
 
-type MemoryCommandAction = "on" | "off" | "toggle";
-
-function parseMemoryCommandAction(args: string): MemoryCommandAction {
+function parseMemoryCommandAction(args: string): "on" | "off" | "toggle" {
 	const action = args.trim().toLowerCase() || "toggle";
 	if (action === "on" || action === "off" || action === "toggle") return action;
 	throw new Error("Usage: /tb-memory [on|off|toggle]");

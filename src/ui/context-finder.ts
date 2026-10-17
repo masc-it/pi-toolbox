@@ -1,15 +1,11 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Editor, type EditorTheme, Key, matchesKey, type TUI } from "@earendil-works/pi-tui";
-import {
-	CONTEXT_FINDER_MODEL,
-	CONTEXT_FINDER_THINKING_LEVEL,
-	type ContextFinderProgress,
-	ContextFinderWorkflow,
-} from "../workflows/context-finder.ts";
+import { type ContextFinderProgress, ContextFinderWorkflow } from "../workflows/context-finder.ts";
+import type { ModelProfileControl, ProfileField } from "./model-profile.ts";
 import type { ToolboxScreen, ToolboxScreenHost } from "./screen.ts";
 
 type ContextFinderMode = "ready" | "searching";
-type FocusTarget = "prompt" | "actions";
+type FocusTarget = ProfileField | "prompt" | "actions";
 
 const ACTION_COUNT = 2;
 
@@ -20,6 +16,7 @@ interface ContextFinderScreenOptions {
 	prompt: string;
 	cwd: string;
 	workflow: ContextFinderWorkflow;
+	profileControl: ModelProfileControl;
 	onSubmit: (prompt: string, references: string) => void;
 }
 
@@ -52,11 +49,14 @@ export class ContextFinderScreen implements ToolboxScreen {
 
 	setFocused(focused: boolean): void {
 		this.hostFocused = focused;
+		this.options.profileControl.setFocused(focused);
 		this.updateEditorFocus();
 	}
 
 	render(width: number): string[] {
+		this.updateEditorFocus();
 		this.updateEditorBorder();
+		if (this.options.profileControl.isOpen) return this.options.profileControl.renderPicker(width);
 		const lines = this.renderPromptSection(width);
 		lines.push(...this.renderStatusLines());
 		lines.push("", this.renderActions(), this.renderHelp());
@@ -64,11 +64,27 @@ export class ContextFinderScreen implements ToolboxScreen {
 	}
 
 	handleInput(data: string): void {
+		if (this.options.profileControl.handleShortcut(data, this.mode === "searching" ? () => this.cancelSearch() : undefined)) {
+			this.updateEditorFocus();
+			return;
+		}
+		if (this.options.profileControl.isOpen) {
+			this.options.profileControl.handleInput(data);
+			this.updateEditorFocus();
+			return;
+		}
 		if (this.mode === "searching") {
 			this.handleSearchingInput(data);
 			return;
 		}
 		if (this.handleReadyShortcut(data)) return;
+		if (this.focusTarget === "model" || this.focusTarget === "thinking") {
+			if (matchesKey(data, Key.enter)) {
+				this.options.profileControl.open(this.focusTarget);
+				this.updateEditorFocus();
+			}
+			return;
+		}
 		if (this.focusTarget === "prompt") {
 			this.handlePromptInput(data);
 			return;
@@ -77,11 +93,13 @@ export class ContextFinderScreen implements ToolboxScreen {
 	}
 
 	invalidate(): void {
+		this.options.profileControl.invalidate();
 		this.promptEditor.invalidate();
 	}
 
 	dispose(): void {
 		this.disposed = true;
+		this.options.profileControl.dispose();
 		this.request?.abort();
 		this.request = null;
 	}
@@ -92,8 +110,9 @@ export class ContextFinderScreen implements ToolboxScreen {
 	}
 
 	private renderPromptSection(width: number): string[] {
+		const profileField = this.focusTarget === "model" || this.focusTarget === "thinking" ? this.focusTarget : null;
 		return [
-			`${this.options.theme.fg("muted", "Model:")} ${this.options.theme.fg("text", CONTEXT_FINDER_MODEL)}  ${this.options.theme.fg("muted", "Thinking:")} ${this.options.theme.fg("text", CONTEXT_FINDER_THINKING_LEVEL)}`,
+			...this.options.profileControl.renderHeader(width, profileField, this.mode === "ready"),
 			"",
 			this.options.theme.fg(
 				this.focusTarget === "prompt" ? "accent" : "muted",
@@ -122,7 +141,7 @@ export class ContextFinderScreen implements ToolboxScreen {
 
 	private renderHelp(): string {
 		const help =
-			this.mode === "searching" ? "Esc cancel search" : "Tab switch focus  Ctrl+. find references  Esc back";
+			this.mode === "searching" ? "Esc cancel search" : "Tab focus  Enter select  Ctrl+. find  Esc back";
 		return this.options.theme.fg("dim", help);
 	}
 
@@ -146,8 +165,8 @@ export class ContextFinderScreen implements ToolboxScreen {
 			this.startSearch();
 			return true;
 		}
-		if (matchesKey(data, Key.tab) || matchesKey(data, Key.shift("tab"))) {
-			this.toggleFocus();
+		if (matchesKey(data, Key.tab)) {
+			this.moveFocus();
 			return true;
 		}
 		if (!matchesKey(data, Key.escape)) return false;
@@ -155,8 +174,10 @@ export class ContextFinderScreen implements ToolboxScreen {
 		return true;
 	}
 
-	private toggleFocus(): void {
-		this.focusTarget = this.focusTarget === "prompt" ? "actions" : "prompt";
+	private moveFocus(): void {
+		const targets: readonly FocusTarget[] = ["model", "thinking", "prompt", "actions"];
+		const index = targets.indexOf(this.focusTarget);
+		this.focusTarget = targets[(index + 1) % targets.length]!;
 		this.updateEditorFocus();
 		this.options.host.requestRender();
 	}
@@ -206,7 +227,7 @@ export class ContextFinderScreen implements ToolboxScreen {
 		this.options.host.requestRender();
 
 		void this.options.workflow
-			.find(prompt, this.options.cwd, request.signal, (progress) => {
+			.find(prompt, this.options.cwd, this.options.profileControl.profile, request.signal, (progress) => {
 				if (this.request !== request || this.disposed) {
 					return;
 				}
@@ -242,7 +263,8 @@ export class ContextFinderScreen implements ToolboxScreen {
 	}
 
 	private updateEditorFocus(): void {
-		this.promptEditor.focused = this.hostFocused && this.mode === "ready" && this.focusTarget === "prompt";
+		this.promptEditor.focused =
+			this.hostFocused && this.mode === "ready" && !this.options.profileControl.isOpen && this.focusTarget === "prompt";
 	}
 }
 

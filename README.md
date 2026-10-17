@@ -26,7 +26,7 @@ Use slash commands if your terminal cannot send the key combinations.
 | `/tb-js-complexity` | None | Analyze JavaScript and TypeScript code complexity. |
 | `/tb-memory [on\|off\|toggle]` | None | Set the Memory state for all sessions. No argument changes the state to its opposite. |
 
-The Toolbox screen shows the Memory state and the counts for pending work, processed facts, and errors.
+The Toolbox screen shows the Memory state. While enabled, it also shows the available service counts for pending work, processed facts, and errors.
 
 ## Prompt Polish
 
@@ -170,7 +170,7 @@ The request to Pi specifies these constraints:
 ## Models and configuration
 
 All model tasks use `openai-codex/gpt-6-luna` by default.
-Thinking levels:
+Default thinking levels:
 
 | Task | Thinking level |
 | --- | --- |
@@ -179,10 +179,23 @@ Thinking levels:
 | Memory extraction | `off` |
 | Memory curation | `medium` |
 
-Prompt Polish reads its model profile from `pi-toolbox/config.json` under the Pi agent directory.
-A profile in this file replaces the default profile.
-To use the default, set `models.prompt_polish` to `null` or remove that field.
-To keep a custom profile, change its model to `gpt-6-luna` as necessary.
+Prompt Polish and Context Finder have selectable Model and Thinking fields in their tool screens.
+Use `Ctrl+P` to open the model picker or `Shift+Tab` to open the thinking picker from anywhere in either tool.
+These use the same keys as Pi's default model and thinking cycling, but open pickers inside Toolbox.
+You can also use `Tab` to focus a field, then `Enter` to open its picker. `Shift+Tab` is reserved for thinking selection.
+Type to search models by provider, ID, or name. Use the arrow keys and `Enter` to select, or `Esc` to cancel.
+The model picker uses the available models from Pi, including configured custom providers.
+The thinking picker shows only levels supported by the selected model.
+Changing models preserves the thinking level when supported; otherwise Pi normalizes it to a supported level shown in the header.
+During a run, `Ctrl+P` or `Shift+Tab` asks before cancelling it: `Enter` cancels the run and opens the picker; `Esc` keeps the run going.
+Selecting or cancelling a picker restores your previous focus and preserves editor text. Changing settings does not start another run.
+
+Selections are saved per tool in `pi-toolbox/config.json` under the Pi agent directory, in `models.prompt_polish` and `models.context_finder`.
+To restore a tool's default profile, set its entry to `null` or remove it.
+Selections do not change the main Pi session model or thinking level.
+The complexity tools continue to submit their generated prompts to the current Pi session.
+
+Context Finder runs a child Pi process, so custom providers must also be discoverable there through Pi configuration or extensions.
 
 Toolbox does not save task editor content or analysis reports.
 Memory can save a prompt after Toolbox sends it to Pi.
@@ -200,23 +213,33 @@ Two background processes handle saved work:
 
 ### Start and stop
 
-A Pi session connects to Memory at `session_start`.
-The first client starts the background service.
-Other sessions use the same `memory.sock` socket.
+Memory is off by default.
+Its shared enabled flag is stored as `true` or `false` in `pi-toolbox/memory-enabled.json` under the Pi agent directory.
+A missing flag means off; SQLite no longer owns this setting.
 
-At `session_shutdown`, Memory completes the open exchange and closes the client connection.
-The service stays available for other sessions.
-A `SIGTERM` signal stops both background processes and removes the socket.
+While off, session startup and conversation hooks do not start a service, open SQLite, connect a socket, or schedule background work.
+Message text is not inspected, transmitted, or saved by Memory. Status checks never start the service.
+
+When enabled, the first client starts the shared service and its extraction and curation workers.
+Other sessions use the same `memory.sock` socket.
+At `session_shutdown`, an enabled client completes its open exchange and disconnects.
+The enabled service stays available for other sessions.
+A `SIGTERM` signal stops the service and workers and removes the socket, but does not change the enabled flag.
 
 ### Enable or disable
 
 Use `/tb-memory off` to disable Memory for all sessions.
-This stops both background processes.
-Clients stay connected.
-Memory does not save new exchanges or messages while disabled.
+This saves the flag first, stops both workers, closes database and client connections, and shuts down the service.
+If no service is running, this command does not launch one.
+Other sessions check the same flag before capture or reconnection, without background polling.
+Disabled requests do not create messages or request receipts.
+Messages sent while off are not queued for later capture.
 
-Use `/tb-memory on` to enable Memory from any session.
-Both processes check SQLite for pending work.
+Use `/tb-memory on` to enable Memory from any session and start the service.
+Both workers check SQLite for pending work. Existing stored data is retained.
+
+After updating Memory code, stop any daemon started by the previous version and reload or restart Pi sessions.
+Reloading an extension does not replace an already-running detached daemon.
 
 ### Upgrade from the old Memory service
 
@@ -238,6 +261,7 @@ The database upgrade makes these changes:
 Default files under `~/.pi/agent/pi-toolbox/`:
 
 ```text
+memory-enabled.json
 memory.sqlite
 memory.sqlite.pre-client-server.bak
 memory.sock

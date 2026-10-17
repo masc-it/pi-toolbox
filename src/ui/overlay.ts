@@ -114,9 +114,9 @@ export class ToolboxOverlay implements Component, Focusable, ToolboxScreenHost {
 
 	private renderMemoryStatus(): string {
 		const { enabled, pending, processed, errors } = this.memoryStatus;
-		const status = enabled ? "on" : "off";
-		const text = `Memory: ${status} · pending ${pending} · processed ${processed} · errors ${errors}`;
-		return this.theme.fg(enabled ? "success" : "muted", text);
+		if (!enabled) return this.theme.fg("muted", "Memory: off");
+		const text = `Memory: on · pending ${pending} · processed ${processed} · errors ${errors}`;
+		return this.theme.fg("success", text);
 	}
 
 	private renderTopBorder(width: number): string {

@@ -1,6 +1,6 @@
 import { copyToClipboard, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import type { TUI } from "@earendil-works/pi-tui";
-import type { ToolboxConfig } from "../domain.ts";
+import type { ModelWorkflow, ToolboxConfig, WorkflowModelProfile } from "../domain.ts";
 import { WorkflowModelClient } from "../model/client.ts";
 import type { ComplexityResult } from "../workflows/complexity-runner.ts";
 import { analyzeRepository, buildComplexityPrompt } from "../workflows/complexity.ts";
@@ -13,6 +13,7 @@ import { PromptPolishWorkflow } from "../workflows/polish.ts";
 import { ComplexityScreen } from "./complexity.ts";
 import { ContextFinderScreen } from "./context-finder.ts";
 import { LandingScreen } from "./landing.ts";
+import { ModelProfileControl } from "./model-profile.ts";
 import { PromptPolishScreen } from "./polish.ts";
 import type { ToolboxScreenFactories, ToolboxScreenHost } from "./screen.ts";
 
@@ -21,6 +22,7 @@ interface ToolboxScreenDependencies {
 	tui: TUI;
 	theme: Theme;
 	config: ToolboxConfig;
+	saveProfile: (workflow: ModelWorkflow, profile: WorkflowModelProfile) => Promise<void>;
 	submitPrompt: (prompt: string) => void;
 }
 
@@ -43,7 +45,19 @@ interface ComplexityPromptSubmission {
 
 export function createToolboxScreens(dependencies: ToolboxScreenDependencies): ToolboxScreenFactories {
 	const { ctx, tui, theme, config, submitPrompt } = dependencies;
-	const workflow = new PromptPolishWorkflow(new WorkflowModelClient(ctx.modelRegistry));
+	const modelClient = new WorkflowModelClient(ctx.modelRegistry);
+	const workflow = new PromptPolishWorkflow(modelClient);
+	const profileControl = (host: ToolboxScreenHost, key: ModelWorkflow) =>
+		new ModelProfileControl({
+			profile: config.models[key],
+			registry: ctx.modelRegistry,
+			theme,
+			onSave: async (profile) => {
+				await dependencies.saveProfile(key, profile);
+				config.models[key] = profile;
+			},
+			requestRender: () => host.requestRender(),
+		});
 	const complexityScreen = (host: ToolboxScreenHost, configuration: ComplexityScreenConfiguration) =>
 		new ComplexityScreen({
 			host,
@@ -72,7 +86,7 @@ export function createToolboxScreens(dependencies: ToolboxScreenDependencies): T
 				tui,
 				theme,
 				source: ctx.ui.getEditorText(),
-				profile: config.models.prompt_polish,
+				profileControl: profileControl(host, "prompt_polish"),
 				workflow,
 				onAccept: (text) => {
 					ctx.ui.setEditorText(text);
@@ -95,7 +109,8 @@ export function createToolboxScreens(dependencies: ToolboxScreenDependencies): T
 				theme,
 				prompt: ctx.ui.getEditorText(),
 				cwd: ctx.cwd,
-				workflow: new ContextFinderWorkflow(),
+				profileControl: profileControl(host, "context_finder"),
+				workflow: new ContextFinderWorkflow(modelClient),
 				onSubmit: (prompt, references) => {
 					const finalPrompt = appendContextReferences(prompt, references);
 					ctx.ui.setEditorText("");

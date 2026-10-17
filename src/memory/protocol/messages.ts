@@ -1,6 +1,6 @@
 import type { MemoryStatus } from "../settings-protocol.ts";
 
-export const MEMORY_PROTOCOL_VERSION = 1 as const;
+export const MEMORY_PROTOCOL_VERSION = 2 as const;
 export const MEMORY_MAX_CLIENT_VERSION_BYTES = 128;
 export const MEMORY_MAX_SESSION_ID_BYTES = 256;
 export const MEMORY_MAX_CWD_BYTES = 16 * 1024;
@@ -25,7 +25,7 @@ export interface MemoryMethodMap {
 	settleExchange: { params: { settledAt: string }; result: boolean };
 	closeSession: { params: { settledAt: string }; result: boolean };
 	getStatus: { params: Record<string, never>; result: MemoryStatus };
-	changeEnabled: { params: { action: "on" | "off" | "toggle" }; result: MemoryStatus };
+	shutdown: { params: Record<string, never>; result: null };
 }
 
 export type MemoryMethod = keyof MemoryMethodMap;
@@ -117,9 +117,10 @@ export function parseMemoryRequest(value: unknown): MemoryRequest {
 export function parseMemoryResponse(value: unknown): MemoryHandshakeResponse | MemoryResponse | MemoryProtocolError {
 	if (!isRecord(value) || typeof value.type !== "string") throw new Error("Memory server returned an invalid message");
 	if (value.type === "handshake-response") {
-		if (value.version !== MEMORY_PROTOCOL_VERSION || typeof value.ok !== "boolean") {
-			throw new Error("Memory server returned an invalid handshake response");
+		if (value.version !== MEMORY_PROTOCOL_VERSION) {
+			throw new Error("Memory service protocol changed. Stop the existing Memory daemon and reload Pi sessions.");
 		}
+		if (typeof value.ok !== "boolean") throw new Error("Memory server returned an invalid handshake response");
 		if (value.ok) {
 			requireExactKeys(value, ["type", "version", "ok"], "handshake response");
 			return { type: "handshake-response", version: MEMORY_PROTOCOL_VERSION, ok: true };
@@ -180,6 +181,7 @@ function parseMethodParams(method: MemoryMethod, value: unknown): MemoryRequest[
 	switch (method) {
 		case "connectSession":
 		case "getStatus":
+		case "shutdown":
 			return requireEmptyRecord(value, `${method} parameters`);
 		case "captureUser":
 		case "captureAgent": {
@@ -193,13 +195,6 @@ function parseMethodParams(method: MemoryMethod, value: unknown): MemoryRequest[
 		case "closeSession": {
 			const params = requireExactRecord(value, ["settledAt"], `${method} parameters`);
 			return { settledAt: requireTimestamp(params.settledAt) };
-		}
-		case "changeEnabled": {
-			const params = requireExactRecord(value, ["action"], "changeEnabled parameters");
-			if (params.action !== "on" && params.action !== "off" && params.action !== "toggle") {
-				throw new Error("changeEnabled has an invalid action");
-			}
-			return { action: params.action };
 		}
 	}
 }
@@ -244,7 +239,7 @@ function isMemoryMethod(value: string): value is MemoryMethod {
 		"settleExchange",
 		"closeSession",
 		"getStatus",
-		"changeEnabled",
+		"shutdown",
 	].includes(value);
 }
 

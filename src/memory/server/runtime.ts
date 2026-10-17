@@ -18,8 +18,7 @@ import {
 import { recordMemoryError } from "../log.ts";
 import { MemoryQueue } from "../queue.ts";
 import { createMemoryRequestIdentity } from "../request-receipts.ts";
-import { MemorySettingsStore } from "../settings.ts";
-import { MemoryServerSettings } from "./settings.ts";
+import { emptyMemoryStatus, MemorySettingsStore } from "../settings.ts";
 import { MemoryConsumerSupervisor } from "./supervisor.ts";
 
 const HANDSHAKE_TIMEOUT_MS = 10_000;
@@ -43,7 +42,6 @@ export class MemoryServer {
 	private readonly consumers: MemoryConsumerSupervisor;
 	private readonly queue: MemoryQueue;
 	private readonly settingsStore: MemorySettingsStore;
-	private readonly settings: MemoryServerSettings;
 	private readonly sockets = new Set<Socket>();
 	private readonly sessionChains = new Map<string, Promise<void>>();
 	private readonly sessionConnections = new Map<string, number>();
@@ -51,11 +49,14 @@ export class MemoryServer {
 	private readonly disconnectedSessionGraceMs: number;
 	private started = false;
 	private stopping = false;
+	private stopFlight: Promise<void> | null = null;
 
 	constructor(
 		private readonly config: MemoryServerConfig,
 		consumers?: MemoryConsumerSupervisor,
 	) {
+		this.settingsStore = new MemorySettingsStore(dirname(config.databasePath));
+		if (!this.settingsStore.isEnabled()) throw new Error("Memory is disabled");
 		const legacyWorkerLockPath = createLegacyMemoryWorkerLockPath(config.databasePath);
 		if (existsSync(legacyWorkerLockPath)) {
 			throw new Error(`Close Pi sessions using the old Memory extension and remove its lock before starting Memory: ${legacyWorkerLockPath}`);
@@ -70,8 +71,6 @@ export class MemoryServer {
 			piInvocation: config.piInvocation,
 		});
 		this.queue = new MemoryQueue(config.databasePath);
-		this.settingsStore = new MemorySettingsStore(config.databasePath);
-		this.settings = new MemoryServerSettings(this.settingsStore, this.consumers);
 		this.server = createServer((socket) => this.accept(socket));
 	}
 
@@ -79,13 +78,21 @@ export class MemoryServer {
 		if (this.started) return;
 		mkdirSync(dirname(this.config.socketPath), { recursive: true, mode: 0o700 });
 		chmodSync(dirname(this.config.socketPath), 0o700);
-		if (this.settingsStore.isEnabled()) await this.consumers.start();
 		try {
+			if (!this.settingsStore.isEnabled()) {
+				await this.stop();
+				return;
+			}
+			await this.consumers.start();
+			if (!this.settingsStore.isEnabled()) {
+				await this.stop();
+				return;
+			}
 			await listen(this.server, this.config.socketPath);
-			chmodSync(this.config.socketPath, 0o600);
 			this.started = true;
+			chmodSync(this.config.socketPath, 0o600);
 		} catch (error) {
-			await this.consumers.stop();
+			await this.stop();
 			throw error;
 		}
 	}
@@ -102,21 +109,35 @@ export class MemoryServer {
 		return this.sockets.size;
 	}
 
-	async stop(): Promise<void> {
-		if (this.stopping) return;
+	stop(beforeDisconnect?: () => Promise<void>): Promise<void> {
+		if (this.stopFlight) return this.stopFlight;
 		this.stopping = true;
+		this.stopFlight = this.finishStop(beforeDisconnect);
+		return this.stopFlight;
+	}
+
+	private async finishStop(beforeDisconnect?: () => Promise<void>): Promise<void> {
 		for (const timer of this.sessionExpiryTimers.values()) clearTimeout(timer);
 		this.sessionExpiryTimers.clear();
-		for (const socket of this.sockets) socket.destroy();
-		if (this.started) await closeServer(this.server);
-		await this.consumers.stop();
-		this.settingsStore.close();
-		this.queue.close();
-		rmSync(this.config.socketPath, { force: true });
-		this.started = false;
+		const serverClosed = this.started ? closeServer(this.server) : Promise.resolve();
+		try {
+			await this.consumers.stop();
+			this.queue.close();
+			// A shutdown reply is sent only after workers and database handles are closed.
+			await beforeDisconnect?.();
+		} finally {
+			for (const socket of this.sockets) socket.destroy();
+			await serverClosed;
+			rmSync(this.config.socketPath, { force: true });
+			this.started = false;
+		}
 	}
 
 	private accept(socket: Socket): void {
+		if (this.stopping) {
+			socket.destroy();
+			return;
+		}
 		this.sockets.add(socket);
 		let session: ClientSession | null = null;
 		let closed = false;
@@ -158,7 +179,14 @@ export class MemoryServer {
 			const requestSession = session;
 			void this.schedule(requestSession.sessionId, async () => {
 				const response = await this.execute(requestSession, request);
-				if (!socket.destroyed) writeFrame(socket, response);
+				if (request.method === "shutdown" && response.ok) {
+					await this.stop(() => new Promise<void>((resolve) => {
+						if (socket.destroyed) resolve();
+						else socket.end(encodeMemoryFrame(response), resolve);
+					}));
+				} else if (!socket.destroyed) {
+					writeFrame(socket, response);
+				}
 			});
 		});
 
@@ -209,8 +237,27 @@ export class MemoryServer {
 		return current;
 	}
 
+	private isEnabled(): boolean {
+		try {
+			return !this.stopping && this.settingsStore.isEnabled();
+		} catch {
+			return false;
+		}
+	}
+
 	private async execute(session: ClientSession, request: MemoryRequest): Promise<MemoryResponse> {
 		try {
+			const enabled = this.isEnabled();
+			if (request.method === "getStatus") {
+				return successResponse(request.id, enabled ? { enabled, ...this.queue.getCounts() } : emptyMemoryStatus(false));
+			}
+			if (request.method === "shutdown") {
+				if (enabled) throw new Error("Disable Memory before shutting down its service");
+				return successResponse(request.id, null);
+			}
+			if (!enabled) {
+				return successResponse(request.id, request.method === "settleExchange" || request.method === "closeSession" ? false : null);
+			}
 			const identity = createMemoryRequestIdentity(request.id, session.sessionId, request.method, request.params);
 			let result: unknown;
 			switch (request.method) {
@@ -218,23 +265,19 @@ export class MemoryServer {
 					result = null satisfies MemoryMethodResult<"connectSession">;
 					break;
 				case "captureUser":
-					result = this.settingsStore.isEnabled()
-						? this.queue.captureUserForSession(identity, {
-							piSessionId: session.sessionId,
-							cwd: session.cwd,
-							startedAt: request.params.createdAt,
-						}, request.params.content)
-						: this.queue.recordRequestResult(identity, null, request.params.createdAt);
+					result = this.queue.captureUserForSession(identity, {
+						piSessionId: session.sessionId,
+						cwd: session.cwd,
+						startedAt: request.params.createdAt,
+					}, request.params.content);
 					break;
 				case "captureAgent":
-					result = this.settingsStore.isEnabled()
-						? this.queue.captureAgentForSession(
-							identity,
-							session.sessionId,
-							request.params.content,
-							request.params.createdAt,
-						)
-						: this.queue.recordRequestResult(identity, null, request.params.createdAt);
+					result = this.queue.captureAgentForSession(
+						identity,
+						session.sessionId,
+						request.params.content,
+						request.params.createdAt,
+					);
 					break;
 				case "settleExchange":
 				case "closeSession":
@@ -245,14 +288,8 @@ export class MemoryServer {
 					) satisfies MemoryMethodResult<"settleExchange">;
 					if (result) this.wake("extraction");
 					break;
-				case "getStatus":
-					result = this.settings.getStatus() satisfies MemoryMethodResult<"getStatus">;
-					break;
-				case "changeEnabled":
-					result = await this.settings.change(identity, request.params.action) satisfies MemoryMethodResult<"changeEnabled">;
-					break;
 			}
-			return { type: "response", version: MEMORY_PROTOCOL_VERSION, id: request.id, ok: true, result };
+			return successResponse(request.id, result);
 		} catch (error) {
 			return failureResponse(request.id, formatError(error));
 		}
@@ -273,12 +310,13 @@ export class MemoryServer {
 			return;
 		}
 		this.sessionConnections.delete(sessionId);
-		if (this.stopping) return;
+		if (!this.isEnabled()) return;
 		const timer = setTimeout(() => {
 			this.sessionExpiryTimers.delete(sessionId);
 			void this.schedule(sessionId, async () => {
 				if (this.sessionConnections.has(sessionId) || this.stopping) return;
 				try {
+					if (!this.isEnabled()) return;
 					if (this.queue.settleOpenExchangeForSession(sessionId, new Date().toISOString())) {
 						this.wake("extraction");
 					}
@@ -332,6 +370,10 @@ function parseServerConfig(value: string | undefined): MemoryServerConfig {
 		knowledgeBaseDirectory: requireNonEmptyString(parsed.knowledgeBaseDirectory, "knowledgeBaseDirectory"),
 		piInvocation: { command, args: [...parsed.piInvocation.args] },
 	};
+}
+
+function successResponse(id: string, result: unknown): MemoryResponse {
+	return { type: "response", version: MEMORY_PROTOCOL_VERSION, id, ok: true, result };
 }
 
 function failureResponse(id: string, error: string): MemoryResponse {

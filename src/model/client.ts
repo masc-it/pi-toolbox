@@ -1,3 +1,4 @@
+import { getSupportedThinkingLevels } from "@earendil-works/pi-ai";
 import { completeSimple, type Api, type Model, type UserMessage } from "@earendil-works/pi-ai/compat";
 import type { ModelRegistry } from "@earendil-works/pi-coding-agent";
 import type { WorkflowModelProfile } from "../domain.ts";
@@ -69,13 +70,7 @@ export class WorkflowModelClient {
 }
 
 export function supportsThinkingLevel(model: Model<Api>, thinkingLevel: WorkflowModelProfile["thinkingLevel"]): boolean {
-	if (thinkingLevel === "off") {
-		return true;
-	}
-	if (!model.reasoning) {
-		return false;
-	}
-	return model.thinkingLevelMap?.[thinkingLevel] !== null;
+	return getSupportedThinkingLevels(model).includes(thinkingLevel);
 }
 
 export function formatModelProfile(profile: WorkflowModelProfile): string {

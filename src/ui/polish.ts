@@ -1,12 +1,11 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Editor, type EditorTheme, Key, matchesKey, type TUI } from "@earendil-works/pi-tui";
-import type { WorkflowModelProfile } from "../domain.ts";
-import { formatModelProfile } from "../model/client.ts";
 import type { PromptPolishWorkflow } from "../workflows/polish.ts";
+import type { ModelProfileControl, ProfileField } from "./model-profile.ts";
 import type { ToolboxScreen, ToolboxScreenHost } from "./screen.ts";
 
 type PolishMode = "workspace" | "generating";
-type FocusTarget = "source" | "result" | "actions";
+type FocusTarget = ProfileField | "source" | "result" | "actions";
 type CopyState = "idle" | "copying" | "copied" | "failed";
 
 const ACTIONS = [
@@ -21,7 +20,7 @@ interface PromptPolishScreenOptions {
 	tui: TUI;
 	theme: Theme;
 	source: string;
-	profile: WorkflowModelProfile;
+	profileControl: ModelProfileControl;
 	workflow: PromptPolishWorkflow;
 	onAccept: (text: string) => void;
 	onCopy: (text: string) => Promise<void>;
@@ -63,12 +62,16 @@ export class PromptPolishScreen implements ToolboxScreen {
 
 	setFocused(focused: boolean): void {
 		this.hostFocused = focused;
+		this.options.profileControl.setFocused(focused);
 		this.updateEditorFocus();
 	}
 
 	render(width: number): string[] {
+		this.updateEditorFocus();
 		this.updateEditorBorders();
-		const lines = [this.renderProfile(), ""];
+		if (this.options.profileControl.isOpen) return this.options.profileControl.renderPicker(width);
+		const profileField = this.focusTarget === "model" || this.focusTarget === "thinking" ? this.focusTarget : null;
+		const lines = [...this.options.profileControl.renderHeader(width, profileField, this.mode === "workspace"), ""];
 		lines.push(this.renderEditorLabel("Source prompt", "source"));
 		lines.push(...this.sourceEditor.render(width));
 		lines.push("", this.renderEditorLabel("Polished prompt", "result"));
@@ -90,12 +93,21 @@ export class PromptPolishScreen implements ToolboxScreen {
 		const help =
 			this.mode === "generating"
 				? ["Esc cancel request"]
-				: ["Tab/Shift+Tab switch focus", "↑↓ select action", "Enter confirm", "Esc back"];
+				: ["Tab switch focus", "↑↓ select action", "Enter confirm", "Esc back"];
 		lines.push(...help.map((text) => this.options.theme.fg("dim", text)));
 		return lines;
 	}
 
 	handleInput(data: string): void {
+		if (this.options.profileControl.handleShortcut(data, this.mode === "generating" ? () => this.cancelRequest() : undefined)) {
+			this.updateEditorFocus();
+			return;
+		}
+		if (this.options.profileControl.isOpen) {
+			this.options.profileControl.handleInput(data);
+			this.updateEditorFocus();
+			return;
+		}
 		if (matchesKey(data, Key.ctrl("s"))) {
 			this.acceptResult();
 			return;
@@ -115,11 +127,7 @@ export class PromptPolishScreen implements ToolboxScreen {
 			return;
 		}
 		if (matchesKey(data, Key.tab)) {
-			this.moveFocus(1);
-			return;
-		}
-		if (matchesKey(data, Key.shift("tab"))) {
-			this.moveFocus(-1);
+			this.moveFocus();
 			return;
 		}
 		if (matchesKey(data, Key.escape)) {
@@ -127,6 +135,13 @@ export class PromptPolishScreen implements ToolboxScreen {
 			return;
 		}
 
+		if (this.focusTarget === "model" || this.focusTarget === "thinking") {
+			if (matchesKey(data, Key.enter)) {
+				this.options.profileControl.open(this.focusTarget);
+				this.updateEditorFocus();
+			}
+			return;
+		}
 		if (this.focusTarget === "actions") {
 			this.handleActionInput(data);
 			return;
@@ -142,22 +157,19 @@ export class PromptPolishScreen implements ToolboxScreen {
 	}
 
 	invalidate(): void {
+		this.options.profileControl.invalidate();
 		this.sourceEditor.invalidate();
 		this.resultEditor.invalidate();
 	}
 
 	dispose(): void {
 		this.disposed = true;
+		this.options.profileControl.dispose();
 		this.request?.abort();
 		this.request = null;
 	}
 
-	private renderProfile(): string {
-		const model = formatModelProfile(this.options.profile);
-		return `${this.options.theme.fg("muted", "Model:")} ${this.options.theme.fg("text", model)}  ${this.options.theme.fg("muted", "Thinking:")} ${this.options.theme.fg("text", this.options.profile.thinkingLevel)}`;
-	}
-
-	private renderEditorLabel(label: string, target: Exclude<FocusTarget, "actions">): string {
+	private renderEditorLabel(label: string, target: "source" | "result"): string {
 		const marker = this.focusTarget === target ? "▸ " : "  ";
 		const color = this.focusTarget === target ? "accent" : "muted";
 		return this.options.theme.fg(color, this.options.theme.bold(`${marker}${label}`));
@@ -181,15 +193,15 @@ export class PromptPolishScreen implements ToolboxScreen {
 	}
 
 	private updateEditorFocus(): void {
-		const editorsInteractive = this.mode === "workspace";
+		const editorsInteractive = this.mode === "workspace" && !this.options.profileControl.isOpen;
 		this.sourceEditor.focused = this.hostFocused && editorsInteractive && this.focusTarget === "source";
 		this.resultEditor.focused = this.hostFocused && editorsInteractive && this.focusTarget === "result";
 	}
 
-	private moveFocus(direction: -1 | 1): void {
-		const targets: readonly FocusTarget[] = ["source", "result", "actions"];
+	private moveFocus(): void {
+		const targets: readonly FocusTarget[] = ["model", "thinking", "source", "result", "actions"];
 		const current = targets.indexOf(this.focusTarget);
-		this.setFocusTarget(targets[(current + direction + targets.length) % targets.length]!);
+		this.setFocusTarget(targets[(current + 1) % targets.length]!);
 	}
 
 	private setFocusTarget(target: FocusTarget): void {
@@ -288,7 +300,7 @@ export class PromptPolishScreen implements ToolboxScreen {
 		this.options.host.requestRender();
 
 		void this.options.workflow
-			.polish(source, this.options.profile, request.signal)
+			.polish(source, this.options.profileControl.profile, request.signal)
 			.then((result) => {
 				if (this.request !== request || request.signal.aborted || this.disposed) {
 					return;

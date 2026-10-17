@@ -11,6 +11,7 @@ import {
 	type MemorySender,
 } from "./config.ts";
 import { canonicalizeWorkingDirectory } from "./paths.ts";
+import type { MemoryStatus } from "./settings-protocol.ts";
 import {
 	MemoryRequestReceipts,
 	REQUEST_RECEIPT_SCHEMA,
@@ -283,26 +284,6 @@ export class MemoryQueue {
 		return start();
 	}
 
-	recordRequestResult(
-		request: MemoryRequestIdentity,
-		result: null | boolean,
-		createdAt: string,
-	): null | boolean {
-		assertIsoUtcTimestamp(createdAt, "Request completion timestamp");
-		const record = this.database.transaction(() => {
-			const receipt = this.receipts.find(request);
-			if (receipt.found) {
-				if (receipt.result !== null && typeof receipt.result !== "boolean") {
-					throw new Error("Memory request receipt has an invalid result");
-				}
-				return receipt.result;
-			}
-			this.receipts.insert(request, result, createdAt);
-			return result;
-		});
-		return record();
-	}
-
 	captureUserForSession(
 		request: MemoryRequestIdentity,
 		exchange: NewMemoryExchange,
@@ -518,6 +499,21 @@ export class MemoryQueue {
 			}
 		});
 		updateAll(ids);
+	}
+
+	getCounts(): Pick<MemoryStatus, "pending" | "processed" | "errors"> {
+		const row = this.database.prepare(`
+			SELECT
+				(SELECT COUNT(*) FROM memory_exchanges WHERE settled_at IS NOT NULL AND extracted_at IS NULL)
+				+ (SELECT COUNT(*) FROM memory_queue WHERE processed_at IS NULL) AS pending,
+				(SELECT COUNT(*) FROM memory_queue WHERE processed_at IS NOT NULL) AS processed,
+				(SELECT COUNT(*) FROM logs) AS errors
+		`).get() as { pending: bigint; processed: bigint; errors: bigint };
+		const counts = { pending: Number(row.pending), processed: Number(row.processed), errors: Number(row.errors) };
+		if (Object.values(counts).some((count) => !Number.isSafeInteger(count) || count < 0)) {
+			throw new Error("Memory status counts exceed the supported range");
+		}
+		return counts;
 	}
 
 	close(): void {

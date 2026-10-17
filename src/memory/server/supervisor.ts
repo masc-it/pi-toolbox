@@ -75,14 +75,6 @@ export class MemoryConsumerSupervisor {
 		await Promise.all(Object.values(this.slots).map((slot) => this.stopSlot(slot)));
 	}
 
-	async setEnabled(enabled: boolean): Promise<void> {
-		if (enabled) {
-			await this.start();
-		} else {
-			await this.stop();
-		}
-	}
-
 	wake(queue: MemoryQueueName): void {
 		const slot = this.slots[queue];
 		if (!this.running) return;

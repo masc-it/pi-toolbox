@@ -1,8 +1,11 @@
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import {
+	DEFAULT_CONTEXT_FINDER_PROFILE,
 	DEFAULT_PROMPT_POLISH_PROFILE,
+	type ModelWorkflow,
 	THINKING_LEVELS,
 	type ToolboxConfig,
 	type WorkflowModelProfile,
@@ -13,6 +16,7 @@ const CONFIG_FILENAME = "config.json";
 
 export class ToolboxConfigStore {
 	readonly path: string;
+	private writeQueue: Promise<void> = Promise.resolve();
 
 	constructor(agentDirectory = getAgentDir()) {
 		this.path = join(agentDirectory, CONFIG_DIRECTORY, CONFIG_FILENAME);
@@ -29,12 +33,45 @@ export class ToolboxConfigStore {
 			throw new Error(`Unable to read Pi Toolbox config at ${this.path}`, { cause: error });
 		}
 	}
+
+	saveProfile(workflow: ModelWorkflow, profile: WorkflowModelProfile): Promise<void> {
+		const snapshot = { ...profile };
+		const write = this.writeQueue.then(() => this.writeProfile(workflow, snapshot));
+		this.writeQueue = write.catch(() => {});
+		return write;
+	}
+
+	private async writeProfile(workflow: ModelWorkflow, profile: WorkflowModelProfile): Promise<void> {
+		const temporaryPath = `${this.path}.${randomUUID()}.tmp`;
+		try {
+			let document: unknown;
+			try {
+				document = JSON.parse(await readFile(this.path, "utf8"));
+			} catch (error) {
+				if (!isMissingFile(error)) throw error;
+				document = createDefaultConfig();
+			}
+			parseConfig(document);
+			// Preserve unrelated settings, including fields from newer Toolbox versions.
+			const config = document as Record<string, unknown> & { models: Record<string, unknown> };
+			config.models[workflow] = profile;
+			parseConfig(config);
+			await mkdir(dirname(this.path), { recursive: true });
+			await writeFile(temporaryPath, `${JSON.stringify(config, null, 2)}\n`, { mode: 0o600 });
+			await rename(temporaryPath, this.path);
+		} catch (error) {
+			throw new Error(`Unable to save Pi Toolbox config at ${this.path}`, { cause: error });
+		} finally {
+			await rm(temporaryPath, { force: true });
+		}
+	}
 }
 
 export function createDefaultConfig(): ToolboxConfig {
 	return {
 		models: {
 			prompt_polish: { ...DEFAULT_PROMPT_POLISH_PROFILE },
+			context_finder: { ...DEFAULT_CONTEXT_FINDER_PROFILE },
 		},
 	};
 }
@@ -47,6 +84,7 @@ function parseConfig(value: unknown): ToolboxConfig {
 	return {
 		models: {
 			prompt_polish: parseOptionalProfile(value.models.prompt_polish) ?? { ...DEFAULT_PROMPT_POLISH_PROFILE },
+			context_finder: parseOptionalProfile(value.models.context_finder) ?? { ...DEFAULT_CONTEXT_FINDER_PROFILE },
 		},
 	};
 }

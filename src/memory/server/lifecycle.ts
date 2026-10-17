@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import type { MemoryConfig, MemoryServicePaths } from "../config.ts";
 import { getPiInvocation, type PiInvocation } from "../../pi/invocation.ts";
+import { MemorySettingsStore } from "../settings.ts";
 
 const SERVER_READY_TIMEOUT_MS = 10_000;
 const SOCKET_CONNECT_TIMEOUT_MS = 500;
@@ -14,19 +15,26 @@ export async function connectToMemoryService(
 	paths: MemoryServicePaths,
 	piInvocation: PiInvocation = getPiInvocation([]),
 ): Promise<Socket> {
+	const settings = new MemorySettingsStore(config.dataDirectory);
+	const assertEnabled = () => {
+		if (!settings.isEnabled()) throw new Error("Memory is disabled");
+	};
+	assertEnabled();
 	mkdirSync(config.dataDirectory, { recursive: true, mode: 0o700 });
 	chmodSync(config.dataDirectory, 0o700);
-	const connected = await tryConnect(paths.socketPath);
+	const connected = await tryConnectToMemoryService(paths.socketPath);
 	if (connected) return connected;
 	assertNoLegacyWorker(paths.legacyWorkerLockPath);
 
 	const deadline = Date.now() + SERVER_READY_TIMEOUT_MS;
 	while (Date.now() < deadline) {
+		assertEnabled();
 		const lock = tryAcquireStartupLock(paths.startupLockPath);
 		if (lock !== null) {
 			try {
-				const racedConnection = await tryConnect(paths.socketPath);
+				const racedConnection = await tryConnectToMemoryService(paths.socketPath);
 				if (racedConnection) return racedConnection;
+				assertEnabled();
 				rmSync(paths.socketPath, { force: true });
 				const server = launchDetachedServer(config, piInvocation, paths.socketPath, paths.logPath);
 				return await waitForSocket(paths.socketPath, deadline, server, paths.logPath);
@@ -37,7 +45,7 @@ export async function connectToMemoryService(
 		}
 
 		removeDeadStartupLock(paths.startupLockPath);
-		const socket = await tryConnect(paths.socketPath);
+		const socket = await tryConnectToMemoryService(paths.socketPath);
 		if (socket) return socket;
 		await delay(SOCKET_RETRY_DELAY_MS);
 	}
@@ -56,7 +64,7 @@ async function waitForSocket(
 	logPath: string,
 ): Promise<Socket> {
 	while (Date.now() < deadline) {
-		const socket = await tryConnect(socketPath);
+		const socket = await tryConnectToMemoryService(socketPath);
 		if (socket) return socket;
 		const exitReason = server.exitReason();
 		if (exitReason !== null) {
@@ -147,7 +155,7 @@ function removeDeadStartupLock(path: string): void {
 	}
 }
 
-function tryConnect(socketPath: string): Promise<Socket | null> {
+export function tryConnectToMemoryService(socketPath: string): Promise<Socket | null> {
 	return new Promise((resolve, reject) => {
 		const socket = connect(socketPath);
 		const timeout = setTimeout(() => socket.destroy(new Error("Memory socket connection timed out")), SOCKET_CONNECT_TIMEOUT_MS);

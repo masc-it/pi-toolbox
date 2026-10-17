@@ -6,6 +6,10 @@ export class MemorySessionClient {
 
 	constructor(private readonly connection: MemoryServerConnection) {}
 
+	get connected(): boolean {
+		return !this.closed && !this.connection.isClosed;
+	}
+
 	async captureUser(content: string, createdAt: string): Promise<void> {
 		this.assertOpen();
 		await this.connection.request("captureUser", { content, createdAt });
@@ -26,9 +30,9 @@ export class MemorySessionClient {
 		return this.connection.request("getStatus", {});
 	}
 
-	changeEnabled(action: "on" | "off" | "toggle"): Promise<MemoryStatus> {
+	async shutdown(): Promise<void> {
 		this.assertOpen();
-		return this.connection.request("changeEnabled", { action });
+		await this.connection.request("shutdown", {});
 	}
 
 	async close(settledAt: string): Promise<void> {
