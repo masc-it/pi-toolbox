@@ -30,8 +30,9 @@ The Toolbox screen shows the Memory state. While enabled, it also shows the avai
 
 ## Prompt Polish
 
-Prompt Polish improves a prompt.
-You can edit the source prompt and the result.
+Prompt Polish sends the draft to the selected model along with the latest user message and the latest completed assistant reply from the current branch, when available.
+It includes only text from those messages, excluding images, tool calls, and reasoning.
+You can edit both the draft and the result. Only the result is submitted to Pi when you accept.
 
 1. Enter a prompt in the Pi editor.
 2. Open Prompt Polish.

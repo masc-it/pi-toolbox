@@ -1,8 +1,11 @@
 import { existsSync } from "node:fs";
-import { getAgentDir, type AgentEndEvent, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { getConversationMessageText } from "../pi/conversation.ts";
 import { createMemoryConfig, createMemoryServicePaths, MEMORY_CLIENT_VERSION } from "./config.ts";
 import { emptyMemoryStatus, MemorySettingsStore } from "./settings.ts";
 import type { MemoryStatus } from "./settings-protocol.ts";
+
+export { getConversationMessageText };
 
 export interface MemorySessionIdentity {
 	sessionId: string;
@@ -228,15 +231,6 @@ export function registerMemory(pi: ExtensionAPI, agentDirectory = getAgentDir())
 	});
 
 	return { getStatus: () => runtime.getStatus() };
-}
-
-export function getConversationMessageText(message: AgentEndEvent["messages"][number]): string {
-	if (message.role !== "user" && message.role !== "assistant") return "";
-	if (typeof message.content === "string") return message.content.trim();
-	return message.content
-		.filter((part) => part.type === "text" && part.text.trim().length > 0)
-		.map((part) => part.type === "text" ? part.text.trim() : "")
-		.join("\n\n");
 }
 
 function parseMemoryCommandAction(args: string): "on" | "off" | "toggle" {

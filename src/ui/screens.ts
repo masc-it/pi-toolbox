@@ -46,7 +46,7 @@ interface ComplexityPromptSubmission {
 export function createToolboxScreens(dependencies: ToolboxScreenDependencies): ToolboxScreenFactories {
 	const { ctx, tui, theme, config, submitPrompt } = dependencies;
 	const modelClient = new WorkflowModelClient(ctx.modelRegistry);
-	const workflow = new PromptPolishWorkflow(modelClient);
+	const workflow = new PromptPolishWorkflow(modelClient, () => ctx.sessionManager.getBranch());
 	const profileControl = (host: ToolboxScreenHost, key: ModelWorkflow) =>
 		new ModelProfileControl({
 			profile: config.models[key],
